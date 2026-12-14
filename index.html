@@ -1,0 +1,189 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>College Manager</title>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.min.js"></script>
+<style>
+:root{--bg:#f3f6f5;--card:#fff;--ink:#14233b;--mute:#5a6779;--line:#d5dedc;--brand:#0f6e68;--on:#fff;--mark:#f2a900;color-scheme:light}
+@media(prefers-color-scheme:dark){:root{--bg:#0f1720;--card:#18222e;--ink:#e8eef4;--mute:#9aabbc;--line:#2c3a49;--brand:#4fc4ba;--on:#08201e;color-scheme:dark}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.45 system-ui,sans-serif}
+main{max-width:1000px;margin:auto;padding:16px}h1{margin:0 0 12px;font-size:1.6rem}h2{font-size:1.15rem}
+button,input,select{font:inherit;padding:8px 12px;border-radius:6px;border:1px solid var(--line);background:var(--card);color:var(--ink)}
+button{cursor:pointer;font-weight:600}.main{background:var(--brand);color:var(--on)}
+#q{width:100%;padding:13px;border:2px solid var(--brand)}
+nav{display:flex;gap:6px;overflow-x:auto;margin:12px 0}nav [aria-current]{border-bottom:4px solid var(--mark)}
+form{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:10px;align-items:end;margin-bottom:14px}
+label{display:grid;gap:3px;color:var(--mute);font-size:.9rem}input,select{width:100%;min-width:0}
+.scroll{overflow-x:auto;background:var(--card);border:1px solid var(--line);border-radius:8px}
+table{width:100%;border-collapse:collapse}th,td{text-align:left;padding:9px 12px;border-bottom:1px solid var(--line);white-space:nowrap}
+td input{width:90px}[hidden]{display:none!important}#msg{color:var(--mute);min-height:1.5em}
+</style>
+</head>
+<body>
+<main>
+<h1>College Manager</h1>
+<div id="msg" role="status"></div>
+<form id="login" hidden><label>Email<input id="email" type="email" required></label><label>Password<input id="pass" type="password" required></label><button class="main">Sign in</button></form>
+<div id="app" hidden>
+<input id="q" type="search" placeholder="Search students, facilitators, courses, payments…" aria-label="Search everything">
+<nav id="nav"></nav>
+<div id="view"></div>
+<p><button id="out">Sign out</button></p>
+</div>
+</main>
+<script>
+// 1. Paste your two values here (Supabase > Project Settings > API Keys / Data API).
+// Use the PUBLISHABLE key only. Never put a secret or service_role key in this file.
+const URL_ = "https://gliabhbrwjmmmhbtdzir.supabase.co";
+const KEY = "sb_publishable_xZLCF5pv3NNNusx-BITZfw_MfP6-0sx";
+
+const sb = supabase.createClient(URL_, KEY);
+const $ = id => document.getElementById(id);
+const esc = v => String(v ?? "").replace(/[&<>"']/g, c => "&#" + c.charCodeAt(0) + ";");
+const say = t => $("msg").textContent = t;
+const D = {};
+const find = (t, id) => D[t]?.find(r => r.id === id) || {};
+const money = n => "R " + Number(n || 0).toFixed(2);
+const label = {
+  students: id => find("students", id).full_name,
+  facilitators: id => find("facilitators", id).full_name,
+  courses: id => find("courses", id).name
+};
+// [column, heading, input type or linked table, required]
+const T = {
+  students: [["full_name","Name","text",1],["student_number","Student number"],["phone","Phone"],["email","Email","email"]],
+  facilitators: [["full_name","Name","text",1],["phone","Phone"],["email","Email","email"]],
+  courses: [["name","Course","text",1],["facilitator_id","Facilitator","facilitators"],["fee","Fee (R)","number",1],["pass_mark","Pass mark","number",1]],
+  assessments: [["course_id","Course","courses",1],["name","Assessment","text",1],["position","Order (highest decides pass)","number",1]],
+  enrolments: [["student_id","Student","students",1],["course_id","Course","courses",1]],
+  payments: [["student_id","Student","students",1],["amount","Amount (R)","number",1],["paid_on","Date","date",1],["method","Method"],["reference","Reference"]]
+};
+const TABS = [...Object.keys(T), "gradebook"];
+let tab = "students", editing = null, course = "";
+
+async function fetchAll(table) {
+  let rows = [];
+  for (let from = 0; ; from += 1000) {
+    const order = table === "grades" ? ["enrolment_id", "assessment_id"] : ["id"];
+    let query = sb.from(table).select("*");
+    order.forEach(c => query = query.order(c));
+    const { data, error } = await query.range(from, from + 999);
+    if (error) throw error;
+    rows = rows.concat(data);
+    if (data.length < 1000) return rows;
+  }
+}
+async function load() {
+  try {
+    await Promise.all([...Object.keys(T), "grades"].map(async t => D[t] = await fetchAll(t)));
+    D.assessments.sort((a, b) => a.position - b.position);
+    render();
+  } catch (e) { say("Could not load: " + e.message); }
+}
+
+const balance = s =>
+  D.enrolments.filter(e => e.student_id === s).reduce((n, e) => n + Number(find("courses", e.course_id).fee || 0), 0)
+  - D.payments.filter(p => p.student_id === s).reduce((n, p) => n + Number(p.amount), 0);
+const cell = (t, r, [k,, type]) => label[type] ? label[type](r[k]) : r[k];
+const table = (heads, rows) => `<div class="scroll"><table><tr>${heads.map(h => `<th>${esc(h)}</th>`).join("")}</tr>${rows.join("")}</table></div>`;
+
+function records(t, rows) {
+  const extra = t === "students";
+  return table([...T[t].map(f => f[1]), ...(extra ? ["Balance"] : []), ""], rows.map(r =>
+    `<tr>${T[t].map(f => `<td>${esc(cell(t, r, f))}</td>`).join("")}${extra ? `<td>${money(balance(r.id))}</td>` : ""}
+    <td><button data-edit="${t}:${r.id}">Edit</button> <button data-del="${t}:${r.id}">Delete</button></td></tr>`));
+}
+
+function search(term) {
+  const words = term.toLowerCase().split(/\s+/);
+  const html = Object.keys(T).map(t => {
+    const hits = D[t].filter(r => {
+      // linked names are included, so a student's name also finds their payments and enrolments
+      const text = T[t].map(f => cell(t, r, f)).join(" ").toLowerCase();
+      return words.every(w => text.includes(w));
+    });
+    return hits.length ? `<h2>${t[0].toUpperCase() + t.slice(1)} (${hits.length})</h2>` + records(t, hits) : "";
+  }).join("");
+  $("view").innerHTML = html || "<p>Nothing matches. Try fewer letters.</p>";
+}
+
+function gradebook() {
+  const c = find("courses", course);
+  const a = D.assessments.filter(x => x.course_id === course);
+  const rows = D.enrolments.filter(e => e.course_id === course).map(e => {
+    const marks = a.map(x => D.grades.find(g => g.enrolment_id === e.id && g.assessment_id === x.id)?.score);
+    const final = marks[marks.length - 1];
+    const result = final == null ? "In progress" : final >= c.pass_mark ? "Pass" : "Not yet";
+    return `<tr><td>${esc(label.students(e.student_id))}</td>${a.map((x, i) =>
+      `<td><input type="number" min="0" max="100" value="${esc(marks[i])}" data-e="${e.id}" data-a="${x.id}" aria-label="${esc(x.name)}"></td>`).join("")}<td>${result}</td></tr>`;
+  });
+  $("view").innerHTML = `<label>Course<select id="course"><option value="">Choose…</option>${D.courses.map(x =>
+    `<option value="${x.id}" ${x.id === course ? "selected" : ""}>${esc(x.name)}</option>`).join("")}</select></label>`
+    + (course ? table(["Student", ...a.map(x => x.name), "Result"], rows) : "<p>Choose a course to capture marks.</p>");
+}
+
+function render() {
+  $("nav").innerHTML = TABS.map(t => `<button data-tab="${t}" ${t === tab ? 'aria-current="page"' : ""}>${t[0].toUpperCase() + t.slice(1)}</button>`).join("");
+  const term = $("q").value.trim();
+  if (term) return search(term);
+  if (tab === "gradebook") return gradebook();
+  const row = editing ? find(tab, editing) : {};
+  $("view").innerHTML = `<form id="f">${T[tab].map(([k, l, type = "text", req]) => {
+    const r = req ? "required" : "", v = row[k] ?? (k === "pass_mark" ? 70 : k === "position" ? 1 : "");
+    return `<label>${l}${label[type]
+      ? `<select name="${k}" ${r}><option value="">Choose…</option>${D[type].map(o => `<option value="${o.id}" ${o.id === v ? "selected" : ""}>${esc(label[type](o.id))}</option>`).join("")}</select>`
+      : `<input name="${k}" type="${type}" value="${esc(v)}" ${type === "number" ? 'step="0.01" min="0"' : ""} ${r}>`}</label>`;
+  }).join("")}<button class="main">${editing ? "Save changes" : "Add"}</button></form>` + records(tab, D[tab]);
+  $("f").onsubmit = async ev => {
+    ev.preventDefault();
+    const values = Object.fromEntries([...new FormData(ev.target)].map(([k, v]) => [k, v.trim() || null]));
+    const { error } = editing ? await sb.from(tab).update(values).eq("id", editing) : await sb.from(tab).insert(values);
+    if (error) return say("Not saved: " + error.message);
+    editing = null; say("Saved"); load();
+  };
+}
+
+$("q").oninput = () => render();
+$("nav").onclick = e => { if (e.target.dataset.tab) { tab = e.target.dataset.tab; editing = null; $("q").value = ""; say(""); render(); } };
+$("view").onclick = async e => {
+  const { edit, del, sure } = e.target.dataset;
+  if (edit) { [tab, editing] = edit.split(":"); $("q").value = ""; render(); scrollTo(0, 0); }
+  if (del) {
+    if (!sure) { e.target.dataset.sure = 1; e.target.textContent = "Confirm"; return; }
+    const [t, id] = del.split(":");
+    const { error } = await sb.from(t).delete().eq("id", id);
+    say(error ? "Not deleted: " + error.message : "Deleted"); load();
+  }
+};
+$("view").onchange = async e => {
+  const i = e.target;
+  if (i.id === "course") { course = i.value; return render(); }
+  if (!i.dataset.e) return;
+  const key = { enrolment_id: i.dataset.e, assessment_id: i.dataset.a };
+  const { error } = i.value === ""
+    ? await sb.from("grades").delete().match(key)
+    : await sb.from("grades").upsert({ ...key, score: Number(i.value) });
+  if (error) return say("Not saved: " + error.message);
+  D.grades = D.grades.filter(g => !(g.enrolment_id === key.enrolment_id && g.assessment_id === key.assessment_id));
+  if (i.value !== "") D.grades.push({ ...key, score: Number(i.value) });
+  say("Saved"); // the Result column refreshes when you reopen the course
+};
+
+function session(s) {
+  $("login").hidden = !!s;
+  $("app").hidden = !s;
+  if (s) load(); else $("view").innerHTML = "";
+}
+$("login").onsubmit = async e => {
+  e.preventDefault();
+  const { error } = await sb.auth.signInWithPassword({ email: $("email").value, password: $("pass").value });
+  if (error) return say(error.message);
+  say(""); session(true);
+};
+$("out").onclick = async () => { await sb.auth.signOut(); session(null); };
+sb.auth.getSession().then(({ data }) => session(data.session));
+</script>
+</body>
+</html>
